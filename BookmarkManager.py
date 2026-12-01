@@ -1484,8 +1484,21 @@ class ProjectTab(QWidget):
         if self.context_changed_callback:
             self.context_changed_callback(self)
 
+    def epsqshot_candidates(self, target, known):
+        """ep/sq/shot の候補を、設定の shot/comp 構造とブックマークのパスから探す。"""
+        pdata = self.project_data
+        templates = [pdata.get("project_shot_structure", ""),
+                     pdata.get("project_comp_structure", "")]
+        for item in pdata.get("bookmarks", []):
+            text = item if isinstance(item, str) else (
+                item.get("text", "") if isinstance(item, dict) else "")
+            templates.append(self._split_text(text)[1])
+        expanded = [expand_template_partial(t, self, known) for t in templates if t]
+        return scan_epsqshot_candidates(expanded, target)
+
     def open_epsqshot_editor(self):
-        dlg = EpSqShotDialog(self, self.project_data.get("epSqShot", {}))
+        dlg = EpSqShotDialog(self, self.project_data.get("epSqShot", {}),
+                             candidate_provider=self.epsqshot_candidates)
         if dlg.exec_():
             self.project_data["epSqShot"] = dlg.result_data()
             # コンボを作り直す（信号は抑止して余計な保存/連鎖を防ぐ）
@@ -3900,19 +3913,238 @@ def _reorder_list(lst, i, delta):
     return i
 
 
+# ============================================================
+#  ep / sq / shot の候補をフォルダ構成から探す
+# ============================================================
+_EPSQSHOT_KEYS = ("ep", "sq", "shot")
+_EPSQSHOT_TOKEN = re.compile(r"\{(ep|sq|shot)\}")
+
+
+def _natural_key(text):
+    return [int(t) if t.isdigit() else t.lower()
+            for t in re.split(r"(\d+)", text)]
+
+
+def expand_template_partial(text, project_tab, known):
+    """パステンプレートの変数を展開する。ただし ep/sq/shot は known にあるものだけ
+    置き換え、残りは {ep} などのまま残す。"""
+    pdata = project_tab.project_data
+    variables = {
+        "proj": project_tab.proj,
+        "show": pdata.get("show") or project_tab.proj,
+        "user": current_user_name(),
+    }
+    variables.update(pdata.get("variables", {}) or {})
+    for k in _EPSQSHOT_KEYS:
+        variables.pop(k, None)
+    variables.update({k: v for k, v in known.items() if v})
+    try:
+        text = text.format_map(_SafeDict(variables))
+    except Exception:
+        return ""
+    return os.path.expandvars(text)
+
+
+def _component_regex(comp):
+    """'{sq}_{shot}' のようなフォルダ名パターンを正規表現に。変数が無ければ None。"""
+    pos, parts, seen = 0, [], set()
+    for m in _EPSQSHOT_TOKEN.finditer(comp):
+        parts.append(re.escape(comp[pos:m.start()]))
+        name = m.group(1)
+        parts.append("(?P=%s)" % name if name in seen else "(?P<%s>.+?)" % name)
+        seen.add(name)
+        pos = m.end()
+    if not seen:
+        return None
+    parts.append(re.escape(comp[pos:]))
+    return re.compile("^" + "".join(parts) + "$", re.IGNORECASE)
+
+
+def _list_subdirs(path):
+    """path 直下のフォルダ名（隠し扱いの . 始まりは除く）。読めなければ None。"""
+    try:
+        with os.scandir(path) as it:
+            names = []
+            for e in it:
+                try:
+                    if e.is_dir() and not e.name.startswith("."):
+                        names.append(e.name)
+                except OSError:
+                    pass
+            return names
+    except OSError:
+        return None
+
+
+def scan_epsqshot_candidates(templates, target, max_branches=300):
+    """展開済みテンプレート（{ep} 等が残っていてよい）から target の候補名を探す。
+
+    例: 'A:/W/shots/{ep}/{sq}/{shot}/houdini', target='ep'
+        -> A:/W/shots 直下のフォルダ名が候補。
+    戻り値: {"names": [...], "scanned": [調べたフォルダ], "missing": [無かったフォルダ],
+             "templates": target を含んでいたテンプレート数}
+    """
+    token = "{%s}" % target
+    found, scanned, missing = {}, [], []
+
+    # target を含む階層までで打ち切り、同じ場所を二度調べないようにまとめる
+    prefixes = {}
+    for t in templates:
+        if not t or token not in t:
+            continue
+        drive, rest = os.path.splitdrive(os.path.normpath(t))
+        comps = [c for c in rest.split(os.sep) if c]
+        for i, c in enumerate(comps):
+            if token in c:
+                comps = comps[:i + 1]
+                break
+        if not drive or _EPSQSHOT_TOKEN.search(drive):
+            continue  # 相対パスや、ドライブ名/共有名に変数があるものは調べようがない
+        key = (drive.lower(), tuple(c.lower() for c in comps))
+        prefixes.setdefault(key, (drive, comps))
+
+    budget = [max_branches]
+
+    def walk(base, comps, idx, bound):
+        for i in range(idx, len(comps)):
+            comp = comps[i]
+            for k, v in bound.items():
+                comp = comp.replace("{%s}" % k, v)
+            rx = _component_regex(comp)
+            if rx is None:
+                base = os.path.join(base, comp)
+                continue
+            names = _list_subdirs(base)
+            if names is None:
+                if base not in missing:
+                    missing.append(base)
+                return
+            if base not in scanned:
+                scanned.append(base)
+            has_target = token in comp
+            for n in names:
+                m = rx.match(n)
+                if not m:
+                    continue
+                if has_target:
+                    found.setdefault(m.group(target), None)
+                elif budget[0] > 0:
+                    budget[0] -= 1
+                    walk(os.path.join(base, n), comps, i + 1,
+                         dict(bound, **m.groupdict()))
+            return
+
+    for drive, comps in prefixes.values():
+        walk(drive + os.sep, comps, 0, {})
+
+    return {"names": sorted(found, key=_natural_key), "scanned": scanned,
+            "missing": missing, "templates": len(prefixes)}
+
+
+class NamePickDialog(QDialog):
+    """名前を1つ手入力するか、フォルダから見つかった候補を選んで追加するダイアログ。"""
+    def __init__(self, parent, kind, existing, scan=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"{kind} 追加")
+        self.setMinimumSize(360, 380)
+        existing = set(existing or [])
+        scan = scan or {"names": [], "scanned": [], "missing": [], "templates": 0}
+        candidates = [n for n in scan["names"] if n not in existing]
+        skipped = len(scan["names"]) - len(candidates)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(6)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel(f"{kind} 名:"))
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("手入力（下の候補から選んでも追加できます）")
+        row.addWidget(self.name_edit)
+        root.addLayout(row)
+
+        head = QHBoxLayout()
+        title = "フォルダから見つかった候補"
+        if skipped:
+            title += f"（登録済み {skipped} 件は除外）"
+        head.addWidget(QLabel(title))
+        head.addStretch()
+        self.select_all_button = QToolButton()
+        self.select_all_button.setText("すべて選択")
+        head.addWidget(self.select_all_button)
+        root.addLayout(head)
+
+        self.list = QListWidget()
+        self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.list.addItems(candidates)
+        root.addWidget(self.list, 1)
+        self.select_all_button.clicked.connect(self.list.selectAll)
+        self.select_all_button.setEnabled(bool(candidates))
+        self.list.itemDoubleClicked.connect(self._accept_single)
+
+        self.info_label = QLabel(self._info_text(kind, scan, candidates))
+        self.info_label.setWordWrap(True)
+        self.info_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        root.addWidget(self.info_label)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+        self.name_edit.setFocus()
+
+    @staticmethod
+    def _info_text(kind, scan, candidates):
+        def fmt(paths):
+            shown = [format_path(p) for p in paths[:3]]
+            if len(paths) > 3:
+                shown.append(f"ほか {len(paths) - 3} か所")
+            return "\n".join("  " + s for s in shown)
+        lines = []
+        if scan["scanned"]:
+            lines.append("調べた場所:\n" + fmt(scan["scanned"]))
+            if not candidates:
+                lines.append("未登録のフォルダはありませんでした。")
+        if scan["missing"]:
+            lines.append("見つからなかった場所:\n" + fmt(scan["missing"]))
+        if not scan["templates"]:
+            lines.append(
+                "{%s} を含むパスが、設定の shot/comp 構造にもブックマークにも"
+                "無いため、候補を探せません。" % kind)
+        return "\n".join(lines)
+
+    def _accept_single(self, item):
+        self.list.clearSelection()
+        item.setSelected(True)
+        self.name_edit.clear()
+        self.accept()
+
+    def names(self):
+        """追加する名前（リストの並び順。手入力があれば末尾に）"""
+        out = [self.list.item(i).text() for i in range(self.list.count())
+               if self.list.item(i).isSelected()]
+        typed = self.name_edit.text().strip()
+        if typed and typed not in out:
+            out.append(typed)
+        return out
+
+
 class EpSqShotDialog(QDialog):
     """ep / sq / shot を3カラムで 追加・削除・並べ替え・改名 する"""
-    def __init__(self, parent, epsqshot):
+    def __init__(self, parent, epsqshot, candidate_provider=None):
         super().__init__(parent)
         self.setWindowTitle("ep / sq / shot の編集")
         self.setMinimumSize(560, 420)
         self.data = json.loads(json.dumps(epsqshot or {}))  # 編集用ディープコピー
         self._loading = False
+        # candidate_provider(target, known) -> scan_epsqshot_candidates の結果
+        self.candidate_provider = candidate_provider
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
-        hint = QLabel("列の項目はダブルクリックで名前変更。ボタンで 追加/削除/並べ替え。")
+        hint = QLabel("列の項目はダブルクリックで名前変更。ボタンで 追加/削除/並べ替え。\n"
+                      "＋ ではフォルダから見つかった候補を選んで追加できます（複数選択可）。")
         hint.setWordWrap(True)
         root.addWidget(hint)
 
@@ -4031,12 +4263,29 @@ class EpSqShotDialog(QDialog):
             self.shot_list.setCurrentRow(0)
         self._loading = False
 
+    # ---- 追加ダイアログ（手入力 + フォルダからの候補）----
+    def _ask_new_names(self, kind, existing, known):
+        scan = None
+        if self.candidate_provider:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                scan = self.candidate_provider(kind, known)
+            except Exception as e:
+                print(f"候補の検索に失敗: {e}")
+            finally:
+                QApplication.restoreOverrideCursor()
+        dlg = NamePickDialog(self, kind, existing, scan)
+        if not dlg.exec_():
+            return []
+        return [n for n in dlg.names() if n not in existing]
+
     # ---- ep 操作 ----
     def add_ep(self):
-        name, ok = QInputDialog.getText(self, "ep 追加", "ep 名:")
-        if ok and name and name not in self.data:
+        names = self._ask_new_names("ep", list(self.data), {})
+        for name in names:
             self.data[name] = {}
-            self.refresh_ep(select=name)
+        if names:
+            self.refresh_ep(select=names[0])
 
     def del_ep(self):
         ep = self.current_ep()
@@ -4065,10 +4314,11 @@ class EpSqShotDialog(QDialog):
         if not ep:
             QMessageBox.information(self, "確認", "先に ep を選択/追加してください。")
             return
-        name, ok = QInputDialog.getText(self, "sq 追加", "sq 名:")
-        if ok and name and name not in self.data[ep]:
+        names = self._ask_new_names("sq", list(self.data[ep]), {"ep": ep})
+        for name in names:
             self.data[ep][name] = []
-            self.refresh_sq(select=name)
+        if names:
+            self.refresh_sq(select=names[0])
 
     def del_sq(self):
         ep, sq = self.current_ep(), self.current_sq()
@@ -4097,10 +4347,13 @@ class EpSqShotDialog(QDialog):
         if shots is None:
             QMessageBox.information(self, "確認", "先に ep と sq を選択/追加してください。")
             return
-        name, ok = QInputDialog.getText(self, "shot 追加", "shot 名:")
-        if ok and name:
-            shots.append(name)
-            self.refresh_shot(select_row=len(shots) - 1)
+        names = self._ask_new_names(
+            "shot", list(shots),
+            {"ep": self.current_ep(), "sq": self.current_sq()})
+        if names:
+            first = len(shots)
+            shots.extend(names)
+            self.refresh_shot(select_row=first)
 
     def del_shot(self):
         shots = self._shots()
