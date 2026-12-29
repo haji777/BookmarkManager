@@ -7,6 +7,7 @@ import shlex
 import getpass
 import configparser
 import ctypes
+import codecs
 import shutil
 import re
 import time
@@ -32,7 +33,8 @@ try:
         QHeaderView, QDialog, QLineEdit, QSpinBox, QLabel, QFormLayout,
         QDialogButtonBox, QRadioButton, QGroupBox, QToolButton, QFileIconProvider,
         QSizePolicy, QTreeView, QSplitter, QFileSystemModel, QCheckBox,
-        QListWidget, QListWidgetItem, QScrollArea, QTreeWidget, QTreeWidgetItem
+        QListWidget, QListWidgetItem, QScrollArea, QTreeWidget, QTreeWidgetItem,
+        QPlainTextEdit
     )
     from PySide6.QtGui import (
         QIcon, QColor, QFont, QPalette, QDrag, QCursor, QKeySequence, QPainter,
@@ -51,7 +53,8 @@ except ImportError:
         QHeaderView, QDialog, QLineEdit, QSpinBox, QLabel, QFormLayout,
         QDialogButtonBox, QRadioButton, QGroupBox, QToolButton, QFileIconProvider,
         QSizePolicy, QTreeView, QSplitter, QFileSystemModel, QCheckBox,
-        QListWidget, QListWidgetItem, QScrollArea, QTreeWidget, QTreeWidgetItem
+        QListWidget, QListWidgetItem, QScrollArea, QTreeWidget, QTreeWidgetItem,
+        QPlainTextEdit
     )
     from PySide2.QtGui import (
         QIcon, QColor, QFont, QPalette, QDrag, QCursor, QKeySequence, QPainter,
@@ -3251,12 +3254,188 @@ def _load_image_oiio(path):
         return None, None
 
 
+# Qt が読めず、Windows 側のコーデック（エクスプローラのサムネイル）に頼る形式
+HEIF_EXTS = {".heic", ".heif", ".hif", ".avif"}
+SHELL_THUMB_EXTS = HEIF_EXTS | {".pdf"}
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
+                ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class _SIZE(ctypes.Structure):
+    _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+
+class _BITMAP(ctypes.Structure):
+    _fields_ = [("bmType", ctypes.c_long), ("bmWidth", ctypes.c_long),
+                ("bmHeight", ctypes.c_long), ("bmWidthBytes", ctypes.c_long),
+                ("bmPlanes", ctypes.c_ushort), ("bmBitsPixel", ctypes.c_ushort),
+                ("bmBits", ctypes.c_void_p)]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_long),
+                ("biHeight", ctypes.c_long), ("biPlanes", ctypes.c_ushort),
+                ("biBitCount", ctypes.c_ushort), ("biCompression", ctypes.c_uint32),
+                ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_long),
+                ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", ctypes.c_uint32),
+                ("biClrImportant", ctypes.c_uint32)]
+
+
+def _hbitmap_to_qimage(gdi32, user32, hbm):
+    bm = _BITMAP()
+    if not gdi32.GetObjectW(hbm, ctypes.sizeof(bm), ctypes.byref(bm)):
+        return None
+    w, h = bm.bmWidth, abs(bm.bmHeight)
+    if w <= 0 or h <= 0:
+        return None
+    info = _BITMAPINFOHEADER()
+    info.biSize = ctypes.sizeof(info)
+    info.biWidth, info.biHeight = w, -h      # 上から下の並びで受け取る
+    info.biPlanes, info.biBitCount = 1, 32
+    buf = (ctypes.c_ubyte * (w * h * 4))()
+    hdc = user32.GetDC(None)
+    try:
+        got = gdi32.GetDIBits(hdc, hbm, 0, h, buf, ctypes.byref(info), 0)
+    finally:
+        user32.ReleaseDC(None, hdc)
+    if not got:
+        return None
+    raw = bytes(buf)
+    alpha = raw[3::4]
+    n = len(alpha)
+    # アルファが全部 0 / 全部 255 なら不透明な画像として扱う
+    opaque = alpha.count(0) == n or alpha.count(255) == n
+    fmt = QImage.Format_RGB32 if opaque else QImage.Format_ARGB32_Premultiplied
+    img = QImage(raw, w, h, w * 4, fmt).copy()
+    return None if img.isNull() else img
+
+
+def _load_image_shell(path, max_px=PREVIEW_MAX_PX):
+    """Windows シェルのサムネイル（エクスプローラに出るものと同じ）を QImage で返す。
+    HEIC など、Windows 側に対応コーデックが入っている形式を表示できる。
+    サムネイルが無い（コーデック未導入など）場合は None。"""
+    if os.name != "nt":
+        return None
+    try:
+        ole32 = ctypes.WinDLL("ole32")
+        shell32 = ctypes.WinDLL("shell32")
+        gdi32 = ctypes.WinDLL("gdi32")
+        user32 = ctypes.WinDLL("user32")
+        HRESULT, vp = ctypes.c_long, ctypes.c_void_p
+        ole32.CoInitializeEx.argtypes = [vp, ctypes.c_ulong]
+        ole32.CoInitializeEx.restype = HRESULT
+        shell32.SHCreateItemFromParsingName.argtypes = [
+            ctypes.c_wchar_p, vp, ctypes.POINTER(_GUID), ctypes.POINTER(vp)]
+        shell32.SHCreateItemFromParsingName.restype = HRESULT
+        gdi32.GetObjectW.argtypes = [vp, ctypes.c_int, vp]
+        gdi32.GetDIBits.argtypes = [vp, vp, ctypes.c_uint, ctypes.c_uint, vp, vp,
+                                    ctypes.c_uint]
+        gdi32.DeleteObject.argtypes = [vp]
+        user32.GetDC.argtypes = [vp]
+        user32.GetDC.restype = vp
+        user32.ReleaseDC.argtypes = [vp, vp]
+
+        # IShellItemImageFactory {bcc18b79-ba16-442f-80c4-8a59c30c463b}
+        iid = _GUID(0xBCC18B79, 0xBA16, 0x442F,
+                    (ctypes.c_ubyte * 8)(0x80, 0xC4, 0x8A, 0x59, 0xC3, 0x0C, 0x46, 0x3B))
+        hr_init = ole32.CoInitializeEx(None, 2)  # STA。初期化済みなら S_FALSE(1)
+        try:
+            factory = vp()
+            hr = shell32.SHCreateItemFromParsingName(
+                os.path.normpath(path), None, ctypes.byref(iid), ctypes.byref(factory))
+            if hr != 0 or not factory:
+                return None
+            vtbl = ctypes.cast(factory, ctypes.POINTER(ctypes.POINTER(vp))).contents
+            release = ctypes.WINFUNCTYPE(ctypes.c_ulong, vp)(vtbl[2])
+            get_image = ctypes.WINFUNCTYPE(
+                HRESULT, vp, _SIZE, ctypes.c_int, ctypes.POINTER(vp))(vtbl[3])
+            hbm = vp()
+            try:
+                # 0x08 = SIIGBF_THUMBNAILONLY（アイコンで代用させない）
+                hr = get_image(factory, _SIZE(max_px, max_px), 0x08, ctypes.byref(hbm))
+            finally:
+                release(factory)
+            if hr != 0 or not hbm:
+                return None
+            try:
+                return _hbitmap_to_qimage(gdi32, user32, hbm)
+            finally:
+                gdi32.DeleteObject(hbm)
+        finally:
+            if hr_init in (0, 1):
+                ole32.CoUninitialize()
+    except Exception as e:
+        print(f"シェルサムネイルの取得に失敗: {e}")
+        return None
+
+
+def _isobmff_image_size(path):
+    """HEIC/AVIF の ispe ボックスから元画像の (幅, 高さ)。分からなければ None。
+    タイル分割やサムネイル用の ispe も入っているので、いちばん大きいものを採る。"""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1024 * 1024)
+    except OSError:
+        return None
+    best, pos = None, 0
+    while True:
+        i = data.find(b"ispe", pos)
+        if i < 0 or i + 16 > len(data):
+            break
+        w, h = struct.unpack(">II", data[i + 8:i + 16])
+        if 0 < w < 100000 and 0 < h < 100000 and (
+                best is None or w * h > best[0] * best[1]):
+            best = (w, h)
+        pos = i + 4
+    return best
+
+
+def _load_pdf_page_qt(path):
+    """PDF の1ページ目（Qt に PDF プラグインがある環境 = PySide6 のみ）。白地に描く。"""
+    reader = QImageReader(path, b"pdf")
+    if not reader.canRead():
+        return None
+    size = reader.size()
+    if size.isValid() and size.width() > 0 and size.height() > 0:
+        reader.setScaledSize(size.scaled(PREVIEW_MAX_PX, PREVIEW_MAX_PX,
+                                         Qt.KeepAspectRatio))
+    img = reader.read()
+    if img.isNull():
+        return None
+    if img.hasAlphaChannel():  # 透明な紙に描かれるので白い紙を敷く
+        page = QImage(img.size(), QImage.Format_RGB32)
+        page.fill(QColor(255, 255, 255))
+        p = QPainter(page)
+        p.drawImage(0, 0, img)
+        p.end()
+        img = page
+    return img
+
+
 def load_preview_image(path):
     """プレビュー画像と元の解像度を返す。読めなければ (None, dims|None)。"""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":  # 1ページ目を画像として。解像度（ピクセル数）は意味が無いので返さない
+        img = _load_pdf_page_qt(path)
+        if img is None:
+            img = _load_image_shell(path)
+        return img, None
     img, dims = _load_image_qt(path)
     if img is not None:
         return img, dims
-    if os.path.splitext(path)[1].lower() in IMAGE_EXTS:
+    if ext in HEIF_EXTS:
+        img = _load_image_shell(path)
+        dims = dims or _isobmff_image_size(path)
+        if img is not None:
+            # 回転情報つき（縦位置で撮った写真など）は、表示される向きに合わせる
+            if dims and (dims[0] > dims[1]) != (img.width() > img.height()) \
+                    and img.width() != img.height():
+                dims = (dims[1], dims[0])
+            return img, dims
+    if ext in IMAGE_EXTS or ext in HEIF_EXTS:
         img, dims2 = _load_image_oiio(path)
         dims = dims or dims2
     if dims is None and path.lower().endswith(".exr"):
@@ -3269,6 +3448,56 @@ def load_preview_image(path):
         except Exception:
             pass
     return img, dims
+
+
+TEXT_PREVIEW_BYTES = 64 * 1024   # テキストプレビューで読む先頭バイト数
+TEXT_PREVIEW_LINES = 300         # 表示する最大行数
+# 中身を調べるまでもなくテキストではない形式（読みに行かない）
+_NO_TEXT_SNIFF_EXTS = (IMAGE_EXTS | VIDEO_EXTS | HEIF_EXTS
+                       | {".pdf", ".zip", ".7z", ".rar", ".gz", ".tar", ".exe", ".dll"})
+
+
+def load_text_preview(path):
+    """テキストファイルなら (先頭部分の文字列, 文字コード名, 途中で切ったか) を返す。
+    テキストでなければ None。拡張子ではなく中身で判定する。"""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(TEXT_PREVIEW_BYTES + 1)
+    except OSError:
+        return None
+    truncated = len(data) > TEXT_PREVIEW_BYTES
+    data = data[:TEXT_PREVIEW_BYTES]
+    if not data:
+        return "", "", False
+    if data.startswith(b"\xef\xbb\xbf"):
+        candidates = [("utf-8-sig", "UTF-8 (BOM)")]
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        candidates = [("utf-16", "UTF-16")]
+    elif b"\x00" in data:
+        return None  # バイナリ
+    else:
+        candidates = [("utf-8", "UTF-8"), ("cp932", "Shift_JIS")]
+    text = enc = None
+    for codec, label in candidates:
+        try:
+            # 途中で切った場合、末尾の文字が欠けていてもエラーにしない
+            text = codecs.getincrementaldecoder(codec)().decode(
+                data, final=not truncated)
+            enc = label
+            break
+        except (UnicodeDecodeError, LookupError):
+            continue
+    if text is None:
+        return None
+    # 制御文字だらけならバイナリとみなす
+    ctrl = sum(1 for ch in text if ch < " " and ch not in "\t\n\r\f\x1b")
+    if ctrl > max(2, len(text) // 200):
+        return None
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if len(lines) > TEXT_PREVIEW_LINES:
+        lines = lines[:TEXT_PREVIEW_LINES]
+        truncated = True
+    return "\n".join(lines), enc, truncated
 
 
 class _PreviewImage(QWidget):
@@ -3318,6 +3547,14 @@ class PreviewPane(QWidget):
         v.setSpacing(6)
         self.image = _PreviewImage()
         v.addWidget(self.image, 1)
+        # テキストファイルの先頭部分（画像の代わりに同じ場所へ表示）
+        self.text = QPlainTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.text.setStyleSheet(
+            "QPlainTextEdit { font-family: Consolas, 'MS Gothic', monospace; }")
+        self.text.hide()
+        v.addWidget(self.text, 1)
         self.info = QLabel()
         self.info.setWordWrap(True)
         self.info.setTextFormat(Qt.RichText)
@@ -3342,28 +3579,59 @@ class PreviewPane(QWidget):
             parts.append("</table>")
         self.info.setText("".join(parts))
 
+    def _show_image(self, pix, fit=True):
+        self.text.hide()
+        self.text.clear()
+        self.image.set_pixmap(pix, fit=fit)
+        self.image.show()
+
+    def _show_text(self, text):
+        self.image.set_pixmap(None)
+        self.image.hide()
+        self.text.setPlainText(text)
+        self.text.show()
+
     def show_entries(self, entries, model):
         if not entries:
-            self.image.set_pixmap(None)
+            self._show_image(None)
             self._set_info([], "項目を選択するとプレビューを表示します")
             return
         if len(entries) > 1:
-            self.image.set_pixmap(None)
+            self._show_image(None)
             total = sum(e.size for e in entries)
             self._set_info([("合計サイズ", human_size(total))],
                            f"{len(entries)}個の項目を選択")
             return
         e = entries[0]
-        path = e.paths[0]
+        path = e.paths[0]   # 連番は先頭フレーム
+        ext = os.path.splitext(path)[1].lower()
         rows = []
         if model is not None:
             rows.append(("種類", model._type_for(e)))
         img, dims = (None, None) if e.is_dir else load_preview_image(path)
+        text_info = None
+        if img is None and not e.is_dir and ext not in _NO_TEXT_SNIFF_EXTS:
+            text_info = load_text_preview(path)
         if img is not None:
-            self.image.set_pixmap(QPixmap.fromImage(img), fit=True)
+            self._show_image(QPixmap.fromImage(img), fit=True)
+        elif text_info is not None:
+            text, enc, truncated = text_info
+            if truncated:
+                text += "\n…"
+            self._show_text(text if (text or truncated) else "（空のファイル）")
+            if enc:
+                rows.append(("文字コード", enc))
+            if truncated:
+                rows.append(("プレビュー", "先頭部分のみ表示"))
         else:
             icon = self._icons.icon(QFileInfo(path))
-            self.image.set_pixmap(icon.pixmap(64, 64), fit=False)
+            self._show_image(icon.pixmap(64, 64), fit=False)
+            if ext in HEIF_EXTS:
+                rows.append(("プレビュー", "表示できません（Windows の HEIF 画像拡張機能と "
+                                           "HEVC ビデオ拡張機能が必要です）"))
+            elif ext == ".pdf":
+                rows.append(("プレビュー", "この環境では PDF を表示できません"
+                                           "（Maya 2025 以降 / Houdini で表示できます）"))
         if dims:
             rows.append(("画像サイズ", f"{dims[0]} x {dims[1]}"))
         if not e.is_dir:
