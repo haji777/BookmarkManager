@@ -3393,6 +3393,28 @@ def _isobmff_image_size(path):
     return best
 
 
+def _webp_image_size(path):
+    """WebP のヘッダーから (幅, 高さ)。分からなければ None。"""
+    try:
+        with open(path, "rb") as f:
+            b = f.read(32)
+    except OSError:
+        return None
+    if len(b) < 30 or b[:4] != b"RIFF" or b[8:12] != b"WEBP":
+        return None
+    tag = b[12:16]
+    if tag == b"VP8X":    # 拡張形式（アルファ・アニメーション等）
+        return (1 + int.from_bytes(b[24:27], "little"),
+                1 + int.from_bytes(b[27:30], "little"))
+    if tag == b"VP8L" and b[20] == 0x2F:   # 可逆圧縮
+        bits = int.from_bytes(b[21:25], "little")
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    if tag == b"VP8 " and b[23:26] == b"\x9d\x01\x2a":   # 非可逆圧縮
+        return (int.from_bytes(b[26:28], "little") & 0x3FFF,
+                int.from_bytes(b[28:30], "little") & 0x3FFF)
+    return None
+
+
 def _load_pdf_page_qt(path):
     """PDF の1ページ目（Qt に PDF プラグインがある環境 = PySide6 のみ）。白地に描く。"""
     reader = QImageReader(path, b"pdf")
@@ -3438,6 +3460,15 @@ def load_preview_image(path):
     if ext in IMAGE_EXTS or ext in HEIF_EXTS:
         img, dims2 = _load_image_oiio(path)
         dims = dims or dims2
+        if img is None:
+            # Qt にも OIIO にも読めない形式（例: Houdini 同梱の Qt は WebP 非対応）は
+            # Windows のサムネイルに頼る
+            img = _load_image_shell(path)
+            if img is not None and dims is None:
+                if ext == ".webp":
+                    dims = _webp_image_size(path)
+                if dims is None and max(img.width(), img.height()) < PREVIEW_MAX_PX:
+                    dims = (img.width(), img.height())  # 縮小されていない = 原寸
     if dims is None and path.lower().endswith(".exr"):
         try:  # 画像は出せなくても解像度だけはヘッダーから読む
             for name, atype, val in read_exr_header(path):
