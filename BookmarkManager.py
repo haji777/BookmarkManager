@@ -3393,6 +3393,36 @@ def _isobmff_image_size(path):
     return best
 
 
+def _jpeg_image_size(path):
+    """JPEG の SOF マーカーから (幅, 高さ)。分からなければ None。"""
+    try:
+        with open(path, "rb") as f:
+            if f.read(2) != b"\xff\xd8":
+                return None
+            while True:
+                b = f.read(1)
+                while b and b != b"\xff":
+                    b = f.read(1)
+                while b == b"\xff":
+                    b = f.read(1)
+                if not b:
+                    return None
+                marker = b[0]
+                if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+                    continue  # 長さを持たないマーカー
+                seg = f.read(2)
+                if len(seg) < 2:
+                    return None
+                length = struct.unpack(">H", seg)[0]
+                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                    data = f.read(5)
+                    h, w = struct.unpack(">HH", data[1:5])
+                    return (w, h) if w and h else None
+                f.seek(length - 2, 1)
+    except (OSError, struct.error):
+        return None
+
+
 def _webp_image_size(path):
     """WebP のヘッダーから (幅, 高さ)。分からなければ None。"""
     try:
@@ -3467,6 +3497,12 @@ def load_preview_image(path):
             if img is not None and dims is None:
                 if ext == ".webp":
                     dims = _webp_image_size(path)
+                elif ext in (".jpg", ".jpeg"):
+                    dims = _jpeg_image_size(path)
+                    # EXIF の回転つき（縦位置の写真）は表示される向きに合わせる
+                    if dims and (dims[0] > dims[1]) != (img.width() > img.height()) \
+                            and img.width() != img.height():
+                        dims = (dims[1], dims[0])
                 if dims is None and max(img.width(), img.height()) < PREVIEW_MAX_PX:
                     dims = (img.width(), img.height())  # 縮小されていない = 原寸
     if dims is None and path.lower().endswith(".exr"):
@@ -3661,8 +3697,8 @@ class PreviewPane(QWidget):
                 rows.append(("プレビュー", "表示できません（Windows の HEIF 画像拡張機能と "
                                            "HEVC ビデオ拡張機能が必要です）"))
             elif ext == ".pdf":
-                rows.append(("プレビュー", "この環境では PDF を表示できません"
-                                           "（Maya 2025 以降 / Houdini で表示できます）"))
+                rows.append(("プレビュー", "この環境では PDF を表示できません（Qt 6 の "
+                                           "PDF プラグイン plugins/imageformats/qpdf.dll が必要）"))
         if dims:
             rows.append(("画像サイズ", f"{dims[0]} x {dims[1]}"))
         if not e.is_dir:
